@@ -10,17 +10,19 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_openssl::SslStream;
+use base64::Engine;
 use futures::channel::oneshot;
 use futures::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use gpui::{
-    AnyWindowHandle, App, Bounds, ContentMask, DevicePixels, DispatchPhase, DynamicTexture, Hitbox, HitboxBehavior, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollEvent,
-    Window, canvas, point, prelude::*, px, size,
+    AnyWindowHandle, App, Bounds, ContentMask, DevicePixels, DispatchPhase, DragMoveEvent, DynamicTexture, ExternalPaths, Hitbox, HitboxBehavior, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollEvent,
+    Window, canvas, div, point, prelude::*, px, size,
 };
 use gtk::glib::translate::{FromGlibPtrFull, ToGlibPtr};
 use gtk::prelude::*;
@@ -36,7 +38,7 @@ use webkit2gtk::{
 };
 use x11::xlib;
 
-use super::{BRIDGE_SCRIPT, PAGE_KEY, HOST_SITE, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, RESOURCE_AUTHORITY, Resources, Response, Webview, is_subdomain, reason};
+use super::{BRIDGE_SCRIPT, PAGE_KEY, HOST_SITE, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, RESOURCE_AUTHORITY, Resources, Response, Webview, is_subdomain, mime_type, reason};
 
 /// The view of a webview, which `place` shows.
 pub type View = Rc<Offscreen>;
@@ -180,6 +182,7 @@ struct OffscreenState {
     keyboard: bool,
     hovered: bool,
     pressed: bool,
+    dragging: bool,
 }
 
 impl Drop for Offscreen {
@@ -264,27 +267,66 @@ impl Offscreen {
         }
         let pieces = |rects: &[Bounds<Pixels>]| -> Vec<Bounds<Pixels>> { rects.iter().map(|rect| rect.intersect(&visible)).filter(|rect| !rect.is_empty()).flat_map(|rect| subtract(rect, hole)).collect() };
         let (painted, hit) = (pieces(&[visible]), pieces(&hit_rects));
+        let (hit_move, hit_drop) = (hit.clone(), hit.clone());
         let view = self.clone();
-        let mut element = canvas(
-            move |_, window, _| hit.iter().map(|rect| window.insert_hitbox(*rect, HitboxBehavior::BlockMouse)).collect::<Vec<Hitbox>>(),
-            move |_, hitboxes, window, _| {
-                view.state.borrow_mut().painted_in = Some(window.current_view());
-                if let Some((texture, _)) = view.state.borrow().texture {
-                    let shown = view.state.borrow().shown;
-                    let logical = |pixels: DevicePixels| px(pixels.0 as f32 / scale);
-                    let bounds = Bounds::new(frame.origin + point(logical(shown.origin.x), logical(shown.origin.y)), size(logical(shown.size.width), logical(shown.size.height)));
-                    for piece in &painted {
-                        window.with_content_mask(Some(ContentMask { bounds: *piece }), |window| {
-                            let _ = window.paint_dynamic_texture(bounds, texture);
-                        });
+        let view_move = self.clone();
+        let view_drop = self.clone();
+        let origin = frame.origin;
+        let mut element = div()
+            .w(clip.size.width)
+            .h(clip.size.height)
+            .on_drag_move(move |event: &DragMoveEvent<ExternalPaths>, _, _| {
+                let pos = event.event.position;
+                let inside = hit_move.iter().any(|rect| rect.contains(&pos));
+                let was = std::mem::replace(&mut view_move.state.borrow_mut().dragging, inside);
+                match (was, inside) {
+                    (false, true) => {
+                        view_move.dispatch_drag("dragenter", pos - origin, &[]);
+                        view_move.dispatch_drag("dragover", pos - origin, &[]);
                     }
+                    (true, true) => view_move.dispatch_drag("dragover", pos - origin, &[]),
+                    (true, false) => view_move.dispatch_drag("dragleave", pos - origin, &[]),
+                    (false, false) => {}
                 }
-                view.listen(window, frame.origin, Rc::new(hitboxes));
-            },
-        )
-        .w(clip.size.width)
-        .h(clip.size.height)
-        .into_any_element();
+            })
+            .on_drop(move |paths: &ExternalPaths, window, cx| {
+                view_drop.state.borrow_mut().dragging = false;
+                let pos = window.mouse_position();
+                if !hit_drop.iter().any(|rect| rect.contains(&pos)) {
+                    return;
+                }
+                let paths = paths.paths().to_vec();
+                let view = view_drop.clone();
+                let relative = pos - origin;
+                cx.spawn(async move |cx| {
+                    let files = cx.background_executor().spawn(async move { read_dropped_files(&paths) }).await;
+                    if !files.is_empty() {
+                        let _ = cx.update(|_| view.dispatch_drag("drop", relative, &files));
+                    }
+                })
+                .detach();
+            })
+            .child(
+                canvas(
+                    move |_, window, _| hit.iter().map(|rect| window.insert_hitbox(*rect, HitboxBehavior::BlockMouse)).collect::<Vec<Hitbox>>(),
+                    move |_, hitboxes, window, _| {
+                        view.state.borrow_mut().painted_in = Some(window.current_view());
+                        if let Some((texture, _)) = view.state.borrow().texture {
+                            let shown = view.state.borrow().shown;
+                            let logical = |pixels: DevicePixels| px(pixels.0 as f32 / scale);
+                            let bounds = Bounds::new(frame.origin + point(logical(shown.origin.x), logical(shown.origin.y)), size(logical(shown.size.width), logical(shown.size.height)));
+                            for piece in &painted {
+                                window.with_content_mask(Some(ContentMask { bounds: *piece }), |window| {
+                                    let _ = window.paint_dynamic_texture(bounds, texture);
+                                });
+                            }
+                        }
+                        view.listen(window, frame.origin, Rc::new(hitboxes));
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element();
         // A deferred element is drawn laid out, as `gpui::deferred` lays out its child before deferring it.
         element.layout_as_root(clip.size.into(), window, cx);
         window.defer_draw(element, clip.origin, 1, None);
@@ -490,6 +532,39 @@ impl Offscreen {
         }
         true
     }
+
+    // shortcut: synthetic DOM DragEvent has isTrusted=false and cannot cross cross-origin iframes; upgrade if WebKitGTK exposes native drop injection.
+    fn dispatch_drag(&self, kind: &str, position: gpui::Point<Pixels>, files: &[(String, &'static str, String)]) {
+        let script = drag_script(kind, f64::from(f32::from(position.x)), f64::from(f32::from(position.y)), files);
+        self.web.evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, |_| {});
+        pump::nudge_pump();
+    }
+}
+
+/// Cap total dropped file bytes read into memory so dropping a huge archive cannot OOM the webview process.
+const MAX_DROP_BYTES: usize = 50 * 1024 * 1024;
+
+fn read_dropped_files(paths: &[PathBuf]) -> Vec<(String, &'static str, String)> {
+    let mut total = 0usize;
+    let mut out = Vec::new();
+    for path in paths {
+        let Ok(meta) = std::fs::metadata(path) else { continue };
+        if !meta.is_file() || total.saturating_add(meta.len() as usize) > MAX_DROP_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        total += bytes.len();
+        out.push((name.to_owned(), mime_type(path), base64::engine::general_purpose::STANDARD.encode(bytes)));
+    }
+    out
+}
+
+fn drag_script(kind: &str, x: f64, y: f64, files: &[(String, &str, String)]) -> String {
+    let payload = serde_json::json!({ "kind": kind, "x": x, "y": y, "files": files });
+    format!(
+        "((d)=>{{let doc=document,x=d.x,y=d.y,el=null;for(let i=0;i<8;i++){{el=doc.elementFromPoint(x,y);if(!el||el.tagName!=='IFRAME')break;try{{const cd=el.contentDocument;if(!cd)break;const r=el.getBoundingClientRect();x-=r.left;y-=r.top;doc=cd;}}catch{{break;}}}}const w=doc.defaultView||window,t=el||doc.body||doc.documentElement;if(!t)return;const dt=new w.DataTransfer();for(const[n,m,b]of d.files){{const s=atob(b),u=new Uint8Array(s.length);for(let i=0;i<s.length;i++)u[i]=s.charCodeAt(i);dt.items.add(new w.File([u],n,{{type:m}}));}}t.dispatchEvent(new w.DragEvent(d.kind,{{bubbles:true,cancelable:true,clientX:x,clientY:y,dataTransfer:dt}}));}})({payload});"
+    )
 }
 
 /// Hands `event` to GTK, with the seat's keyboard or pointer as its device (a headless compositor has no seat), then
@@ -1024,5 +1099,28 @@ mod tests {
     fn a_release_holds_the_released_button_in_its_state() {
         assert_eq!(gdk_pointer(Pointer::Up { button: MouseButton::Left }, Modifiers::default()), GdkPointer { kind: gdk::ffi::GDK_BUTTON_RELEASE, button: 1, state: gdk::ffi::GDK_BUTTON1_MASK });
         assert_eq!(gdk_pointer(Pointer::Up { button: MouseButton::Navigate(gpui::NavigationDirection::Back) }, Modifiers::default()), GdkPointer { kind: gdk::ffi::GDK_BUTTON_RELEASE, button: 8, state: 0 });
+    }
+
+    #[test]
+    fn read_dropped_files_skips_directories_and_encodes_files() {
+        let dir = std::env::temp_dir().join(format!("rscode-dnd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.png");
+        std::fs::write(&file, b"abc").unwrap();
+        let files = read_dropped_files(&[dir.clone(), file]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(files, vec![("note.png".to_owned(), "image/png", "YWJj".to_owned())]);
+    }
+
+    #[test]
+    fn drag_script_serializes_event_and_files() {
+        let script = drag_script("drop", 12.5, 34.0, &[("a'b.txt".to_owned(), "text/plain", "YWJj".to_owned())]);
+        assert!(script.contains("\"kind\":\"drop\""));
+        assert!(script.contains("\"x\":12.5"));
+        assert!(script.contains("\"y\":34.0"));
+        assert!(script.contains("a'b.txt"));
+        assert!(script.contains("text/plain"));
+        assert!(script.contains("YWJj"));
     }
 }
