@@ -533,7 +533,7 @@ impl Offscreen {
         true
     }
 
-    // shortcut: synthetic DOM DragEvent has isTrusted=false and cannot cross cross-origin iframes; upgrade if WebKitGTK exposes native drop injection.
+    // shortcut: synthetic DOM DragEvent has isTrusted=false; upgrade if WebKitGTK exposes native drop injection.
     fn dispatch_drag(&self, kind: &str, position: gpui::Point<Pixels>, files: &[(String, &'static str, String)]) {
         let script = drag_script(kind, f64::from(f32::from(position.x)), f64::from(f32::from(position.y)), files);
         self.web.evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, |_| {});
@@ -560,11 +560,12 @@ fn read_dropped_files(paths: &[PathBuf]) -> Vec<(String, &'static str, String)> 
     out
 }
 
+/// Runs in every frame so `drag_script` can relay drops through nested same-origin and cross-origin iframes.
+const DRAG_BRIDGE_SCRIPT: &str = "(()=>{const f=(d)=>{const el=document.elementFromPoint(d.x,d.y);if(el&&el.tagName==='IFRAME'&&el.contentWindow){const r=el.getBoundingClientRect();el.contentWindow.postMessage({__rscodeDrop:{kind:d.kind,x:d.x-r.left,y:d.y-r.top,files:d.files}},'*');return;}const t=el||document.body||document.documentElement;if(!t)return;const dt=new DataTransfer();for(const[n,m,b]of d.files){const s=atob(b),u=new Uint8Array(s.length);for(let i=0;i<s.length;i++)u[i]=s.charCodeAt(i);dt.items.add(new File([u],n,{type:m}));}t.dispatchEvent(new DragEvent(d.kind,{bubbles:true,cancelable:true,clientX:d.x,clientY:d.y,dataTransfer:dt}));};window.__rscodeDrop=f;window.addEventListener('message',(e)=>{if(e.source===window.parent&&e.data&&e.data.__rscodeDrop)f(e.data.__rscodeDrop);});})();";
+
 fn drag_script(kind: &str, x: f64, y: f64, files: &[(String, &str, String)]) -> String {
     let payload = serde_json::json!({ "kind": kind, "x": x, "y": y, "files": files });
-    format!(
-        "((d)=>{{let doc=document,x=d.x,y=d.y,el=null;for(let i=0;i<8;i++){{el=doc.elementFromPoint(x,y);if(!el||el.tagName!=='IFRAME')break;try{{const cd=el.contentDocument;if(!cd)break;const r=el.getBoundingClientRect();x-=r.left;y-=r.top;doc=cd;}}catch{{break;}}}}const w=doc.defaultView||window,t=el||doc.body||doc.documentElement;if(!t)return;const dt=new w.DataTransfer();for(const[n,m,b]of d.files){{const s=atob(b),u=new Uint8Array(s.length);for(let i=0;i<s.length;i++)u[i]=s.charCodeAt(i);dt.items.add(new w.File([u],n,{{type:m}}));}}t.dispatchEvent(new w.DragEvent(d.kind,{{bubbles:true,cancelable:true,clientX:x,clientY:y,dataTransfer:dt}}));}})({payload});"
-    )
+    format!("window.__rscodeDrop&&window.__rscodeDrop({payload});")
 }
 
 /// Hands `event` to GTK, with the seat's keyboard or pointer as its device (a headless compositor has no seat), then
@@ -735,6 +736,7 @@ impl Native {
             resources.receive(&text);
         });
         content.add_script(&UserScript::new(BRIDGE_SCRIPT, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
+        content.add_script(&UserScript::new(DRAG_BRIDGE_SCRIPT, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
 
         let web = webkit2gtk::WebView::builder().web_context(&context).user_content_manager(&content).build();
         // The page background shows until the host page paints, as the transparent iframe does upstream.
