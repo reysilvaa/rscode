@@ -742,7 +742,9 @@ impl Native {
         });
         proxy.start();
         let mut settings = NetworkProxySettings::new(None, &[]);
-        settings.add_proxy_for_scheme("https", &format!("http://rscode:{proxy_token}@127.0.0.1:{port}"));
+        let proxy_url = format!("http://rscode:{proxy_token}@127.0.0.1:{port}");
+        settings.add_proxy_for_scheme("https", &proxy_url);
+        settings.add_proxy_for_scheme("http", &proxy_url);
         context.website_data_manager().expect("a context has a data manager").set_network_proxy_settings(NetworkProxyMode::Custom, Some(&mut settings));
         // HTTP_LOOPBACK_ONLY_RULES keep http to loopback.
         context.security_manager().expect("a context has a security manager").register_uri_scheme_as_secure("http");
@@ -1014,7 +1016,10 @@ async fn serve(connection: gio::SocketConnection, state: Rc<ProxyState>) {
         }
         ProxyAuth::Denied => return,
     }
-    let Some(target) = head.line.strip_prefix("CONNECT ").and_then(|rest| rest.split(' ').next()).map(str::to_string) else { return };
+    let Some(target) = head.line.strip_prefix("CONNECT ").and_then(|rest| rest.split(' ').next()).map(str::to_string) else {
+        forward_http(stream, head).await;
+        return;
+    };
     let host = target.rsplit_once(':').map_or(target.as_str(), |(host, _)| host).to_ascii_lowercase();
     if !is_subdomain(&host, HOST_SITE) && !is_subdomain(&host, RESOURCE_AUTHORITY) {
         let Ok(upstream) = gio::SocketClient::new().connect_to_host_future(&target, 443).await else {
@@ -1060,6 +1065,7 @@ async fn serve(connection: gio::SocketConnection, state: Rc<ProxyState>) {
 
 struct Head {
     line: String,
+    headers: Vec<String>,
     range: Option<String>,
     proxy_authorization: Option<String>,
 }
@@ -1069,12 +1075,13 @@ const MAX_LINE_BYTES: usize = 8192;
 /// A request line and its headers, of which `Range` and `Proxy-Authorization` are kept; `None` once the connection closed or exceeded bounds.
 async fn read_head(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<Head> {
     let line = read_line(reader).await?;
+    let mut headers = Vec::new();
     let mut range = None;
     let mut proxy_authorization = None;
     for _ in 0..64 {
         let header = read_line(reader).await?;
         if header.is_empty() {
-            return Some(Head { line, range, proxy_authorization });
+            return Some(Head { line, headers, range, proxy_authorization });
         }
         if let Some((name, value)) = header.split_once(':') {
             if name.eq_ignore_ascii_case("range") {
@@ -1083,8 +1090,61 @@ async fn read_head(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<Head> {
                 proxy_authorization = Some(value.trim().to_string());
             }
         }
+        headers.push(header);
     }
     None
+}
+
+/// Forwards a plain HTTP proxy request and rewrites `Content-Security-Policy` `frame-ancestors` for `HOST_SITE`.
+async fn forward_http<S: futures::io::AsyncRead + futures::io::AsyncWrite + Unpin>(mut client: BufReader<S>, head: Head) {
+    let mut parts = head.line.splitn(3, ' ');
+    let (Some(method), Some(url), Some(ver)) = (parts.next(), parts.next(), parts.next()) else { return };
+    let Some(rest) = url.strip_prefix("http://") else { return };
+    let (authority, path) = rest.find('/').map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
+    let Ok(upstream) = gio::SocketClient::new().connect_to_host_future(authority, 80).await else {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        return;
+    };
+    let Ok(upstream) = upstream.into_async_read_write() else { return };
+    let (mut up_read, mut up_write) = upstream.split();
+    let mut req = format!("{method} {path} {ver}\r\n");
+    for h in head.headers.iter().filter(|h| !h.split_once(':').is_some_and(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization") || k.eq_ignore_ascii_case("proxy-connection") || k.eq_ignore_ascii_case("connection"))) {
+        req.push_str(&format!("{h}\r\n"));
+    }
+    if up_write.write_all(format!("{req}Connection: close\r\n\r\n").as_bytes()).await.is_err() {
+        return;
+    }
+    let (mut client_read, mut client_write) = client.split();
+    let to_client = async {
+        let mut up_read = BufReader::new(&mut up_read);
+        let Some(resp_head) = read_head(&mut up_read).await else { return };
+        let mut resp = format!("{}\r\n", resp_head.line);
+        let mut content_length = None;
+        for h in &resp_head.headers {
+            if let Some((k, v)) = h.split_once(':') && k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<u64>().ok();
+            }
+            resp.push_str(&format!("{}\r\n", rewrite_csp_header(h)));
+        }
+        if client_write.write_all(format!("{resp}\r\n").as_bytes()).await.is_ok() {
+            match content_length {
+                Some(n) => { let _ = futures::io::copy(&mut up_read.take(n), &mut client_write).await; }
+                None => { let _ = futures::io::copy(&mut up_read, &mut client_write).await; }
+            }
+        }
+    };
+    if let futures::future::Either::Left((_, to_client)) = futures::future::select(futures::io::copy(&mut client_read, &mut up_write), Box::pin(to_client)).await {
+        to_client.await;
+    }
+}
+
+fn rewrite_csp_header(header: &str) -> String {
+    match header.split_once(':') {
+        Some((k, v)) if k.eq_ignore_ascii_case("content-security-policy") && v.to_ascii_lowercase().contains("frame-ancestors") && v.contains("vscode-webview:") => {
+            format!("{k}:{}", v.replacen("vscode-webview:", &format!("vscode-webview: https://*.{HOST_SITE}"), 1))
+        }
+        _ => header.to_string(),
+    }
 }
 
 /// A line without its line break; `None` once the connection closed or exceeded `MAX_LINE_BYTES`.
@@ -1129,7 +1189,7 @@ mod tests {
     use gpui::{Modifiers, MouseButton};
     use gtk::gdk;
 
-    use super::{GdkPointer, OffscreenState, Pointer, ProxyAuth, authorize_proxy_client, gdk_pointer, is_own_connection, proxied_host, proxy_credentials, read_image, unpremultiply_bgra};
+    use super::{GdkPointer, OffscreenState, Pointer, ProxyAuth, authorize_proxy_client, gdk_pointer, is_own_connection, proxied_host, proxy_credentials, read_image, rewrite_csp_header, unpremultiply_bgra};
 
     #[test]
     fn unpremultiply_matches_the_division_for_every_alpha_and_channel() {
@@ -1202,6 +1262,15 @@ mod tests {
         assert_eq!(authorize_proxy_client(false, None, &expected), ProxyAuth::Challenge);
         assert_eq!(authorize_proxy_client(false, Some("Basic wrong"), &expected), ProxyAuth::Denied);
         assert_eq!(authorize_proxy_client(false, Some(&expected), &expected), ProxyAuth::Allowed);
+    }
+
+    #[test]
+    fn csp_frame_ancestors_allows_host_site_when_vscode_webview_is_allowed() {
+        assert_eq!(
+            rewrite_csp_header("Content-Security-Policy: frame-ancestors 'self' http://127.0.0.1:* vscode-webview: vscode-file:;"),
+            "Content-Security-Policy: frame-ancestors 'self' http://127.0.0.1:* vscode-webview: https://*.vscode-webview.vscode-cdn.net vscode-file:;"
+        );
+        assert_eq!(rewrite_csp_header("Content-Security-Policy: default-src 'none'"), "Content-Security-Policy: default-src 'none'");
     }
 
     /// rscode#864: two chat panels, a click into the second one: the first gives up the keyboard, and a view of another
